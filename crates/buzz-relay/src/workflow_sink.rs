@@ -176,10 +176,12 @@ impl ActionSink for RelayActionSink {
         channel_id: &str,
         text: &str,
         author_pubkey: &str,
+        mention_pubkeys: &[String],
     ) -> Pin<Box<dyn Future<Output = Result<String, ActionSinkError>> + Send + '_>> {
         let channel_id = channel_id.to_owned();
         let text = text.to_owned();
         let author_pubkey = author_pubkey.to_owned();
+        let mention_pubkeys = mention_pubkeys.to_owned();
 
         Box::pin(async move {
             // 0. Upgrade weak reference — fails only during shutdown.
@@ -288,7 +290,35 @@ impl ActionSink for RelayActionSink {
                     Some((name, nostr::PublicKey::from_slice(&u.pubkey).ok()?.to_hex()))
                 })
                 .collect();
+            let member_pubkey_hexes: std::collections::HashSet<String> = members
+                .iter()
+                .filter_map(|member| nostr::PublicKey::from_slice(&member.pubkey).ok())
+                .map(|pubkey| pubkey.to_hex())
+                .collect();
+            let mut resolved_mentions = Vec::new();
+            for raw in mention_pubkeys {
+                let mentioned = nostr::PublicKey::from_hex(&raw)
+                    .map_err(|e| {
+                        ActionSinkError::InvalidInput(format!(
+                            "invalid mention pubkey '{raw}': {e}"
+                        ))
+                    })?
+                    .to_hex();
+                if !member_pubkey_hexes.contains(&mentioned) {
+                    return Err(ActionSinkError::InvalidInput(format!(
+                        "mentioned pubkey is not a destination channel member: {mentioned}"
+                    )));
+                }
+                if mentioned != author_pubkey_hex && !resolved_mentions.contains(&mentioned) {
+                    resolved_mentions.push(mentioned);
+                }
+            }
             for mentioned in resolve_mention_pubkeys(&text, &named_members) {
+                if mentioned != author_pubkey_hex && !resolved_mentions.contains(&mentioned) {
+                    resolved_mentions.push(mentioned);
+                }
+            }
+            for mentioned in resolved_mentions {
                 if mentioned == author_pubkey_hex {
                     continue;
                 }
@@ -676,6 +706,7 @@ mod integration_tests {
                 &channel.id.to_string(),
                 "heads up @Robby — please take a look",
                 &author_hex,
+                &[],
             )
             .await
             .expect("send_message");

@@ -201,6 +201,9 @@ enum Cmd {
     /// Create, trigger, and manage workflows
     #[command(subcommand)]
     Workflows(WorkflowsCmd),
+    /// Create and manage durable one-shot scheduled messages
+    #[command(subcommand)]
+    Schedules(SchedulesCmd),
     /// Read the activity feed
     #[command(subcommand)]
     Feed(FeedCmd),
@@ -939,6 +942,40 @@ pub enum WorkflowsCmd {
         /// Optional note to include with the approval/denial
         #[arg(long)]
         note: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SchedulesCmd {
+    /// Schedule a one-shot message
+    Create {
+        /// Destination channel UUID
+        #[arg(long)]
+        channel: String,
+        /// Absolute RFC 3339 time, for example 2026-08-10T19:00:00Z
+        #[arg(long, required_unless_present = "after", conflicts_with = "after")]
+        at: Option<String>,
+        /// Delay from now, for example 2m, 1h, or 1d
+        #[arg(long, required_unless_present = "at", conflicts_with = "at")]
+        after: Option<String>,
+        /// Message text; use '-' to read from stdin
+        #[arg(long)]
+        content: String,
+        /// Recipient pubkey (hex or npub) to notify; repeat for multiple recipients
+        #[arg(long = "mention")]
+        mentions: Vec<String>,
+    },
+    /// List your scheduled messages in a channel
+    List {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+    },
+    /// Cancel one of your scheduled messages
+    Cancel {
+        /// Schedule UUID returned by `schedules create`
+        #[arg(long)]
+        schedule: String,
     },
 }
 
@@ -1981,6 +2018,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Dms(sub) => commands::dms::dispatch(sub, &client).await,
         Cmd::Users(sub) => commands::users::dispatch(sub, &client, &cli.format).await,
         Cmd::Workflows(sub) => commands::workflows::dispatch(sub, &client).await,
+        Cmd::Schedules(sub) => commands::schedules::dispatch(sub, &client).await,
         Cmd::Feed(sub) => commands::feed::dispatch(sub, &client, &cli.format).await,
         Cmd::Social(sub) => commands::social::dispatch(sub, &client).await,
         Cmd::Notes(sub) => commands::notes::dispatch(sub, &client).await,
@@ -2078,6 +2116,32 @@ mod tests {
     }
 
     #[test]
+    fn schedules_create_requires_exactly_one_time_selector() {
+        let common = [
+            "schedules",
+            "create",
+            "--channel",
+            "50b0a576-338e-54ab-b615-2fcf276f86d8",
+            "--content",
+            "HEY!",
+        ];
+
+        let mut missing = vec!["buzz"];
+        missing.extend(common);
+        assert!(Cli::try_parse_from(missing).is_err());
+
+        let mut relative = vec!["buzz"];
+        relative.extend(common);
+        relative.extend(["--after", "2m"]);
+        assert!(Cli::try_parse_from(relative).is_ok());
+
+        let mut conflicting = vec!["buzz"];
+        conflicting.extend(common);
+        conflicting.extend(["--after", "2m", "--at", "2026-08-10T19:00:00Z"]);
+        assert!(Cli::try_parse_from(conflicting).is_err());
+    }
+
+    #[test]
     fn command_inventory_is_stable() {
         let expected_groups: Vec<&str> = vec![
             "agents",
@@ -2098,6 +2162,7 @@ mod tests {
             "projects",
             "reactions",
             "repos",
+            "schedules",
             "social",
             "upload",
             "users",
@@ -2211,6 +2276,7 @@ mod tests {
             names(&cmd, "workflows"),
             vec!["approve", "create", "delete", "get", "list", "runs", "trigger", "update"]
         );
+        assert_eq!(names(&cmd, "schedules"), vec!["cancel", "create", "list"]);
         assert_eq!(names(&cmd, "feed"), vec!["get"]);
         assert_eq!(
             names(&cmd, "social"),

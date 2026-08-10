@@ -54,8 +54,11 @@ pub enum TriggerDef {
         #[serde(default)]
         filter: Option<String>,
     },
-    /// Fires on a cron schedule.
+    /// Fires once at an absolute time or on a recurring schedule.
     Schedule {
+        /// One-shot RFC 3339 timestamp. Mutually exclusive with `cron` and `interval`.
+        #[serde(default)]
+        at: Option<chrono::DateTime<chrono::Utc>>,
         /// Cron expression (UTC). Mutually exclusive with `interval`.
         #[serde(default)]
         cron: Option<String>,
@@ -97,6 +100,9 @@ pub enum ActionDef {
         /// Optional channel UUID override. Must be a valid UUID string.
         #[serde(default)]
         channel: Option<String>,
+        /// Explicit recipient pubkeys to mention when the message is sent.
+        #[serde(default)]
+        mentions: Vec<String>,
     },
     /// Send a direct message to a user.
     SendDm {
@@ -205,16 +211,20 @@ impl WorkflowDef {
             }
         }
 
-        if let TriggerDef::Schedule { cron, interval } = &self.trigger {
-            if cron.is_none() && interval.is_none() {
+        if let TriggerDef::Schedule { at, cron, interval } = &self.trigger {
+            let configured = usize::from(at.is_some())
+                + usize::from(cron.is_some())
+                + usize::from(interval.is_some());
+            if configured == 0 {
                 return Err(WorkflowError::InvalidDefinition(
-                    "schedule trigger requires either 'cron' or 'interval'".into(),
+                    "schedule trigger requires one of 'at', 'cron', or 'interval'".into(),
                 ));
             }
 
-            if cron.is_some() && interval.is_some() {
+            if configured > 1 {
                 return Err(WorkflowError::InvalidDefinition(
-                    "schedule trigger cannot specify both 'cron' and 'interval'; use one or the other".into(),
+                    "schedule trigger cannot combine 'at', 'cron', and 'interval'; use exactly one"
+                        .into(),
                 ));
             }
 
@@ -228,12 +238,30 @@ impl WorkflowDef {
                         "invalid interval '{dur}': expected a duration like '30m', '1h', or '60s'"
                     ))
                 })?;
-                // Fix 4: the cron loop ticks every 60s, so sub-minute intervals
-                // can never fire correctly. Reject them at definition time.
+                // Keep recurring workflows at minute granularity. One-shot
+                // reminders use `at` and are scanned on the tighter scheduler tick.
                 if secs < 60 {
                     return Err(WorkflowError::InvalidDefinition(
-                        "interval must be at least 60s (cron loop ticks every 60 seconds)".into(),
+                        "interval must be at least 60s".into(),
                     ));
+                }
+            }
+        }
+
+        for step in &self.steps {
+            if let ActionDef::SendMessage { mentions, .. } = &step.action {
+                if mentions.len() > 50 {
+                    return Err(WorkflowError::InvalidDefinition(
+                        "send_message supports at most 50 explicit mentions".into(),
+                    ));
+                }
+                for mention in mentions {
+                    if mention.len() != 64 || !mention.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    {
+                        return Err(WorkflowError::InvalidDefinition(format!(
+                            "invalid send_message mention pubkey '{mention}'"
+                        )));
+                    }
                 }
             }
         }
@@ -512,7 +540,7 @@ mod tests {
         let yaml = "name: Interval Schedule\ntrigger:\n  on: schedule\n  interval: 30m\nsteps:\n  - id: s1\n    action: send_message\n    text: tick\n";
         let (def, _) = parse_yaml(yaml).expect("parse failed");
         match &def.trigger {
-            TriggerDef::Schedule { cron, interval } => {
+            TriggerDef::Schedule { cron, interval, .. } => {
                 assert!(cron.is_none());
                 assert_eq!(interval.as_deref(), Some("30m"));
             }
@@ -868,6 +896,40 @@ mod tests {
         // 30m = 1800s, well above the 60s minimum.
         let yaml = "name: Interval Schedule\ntrigger:\n  on: schedule\n  interval: 30m\nsteps:\n  - id: s1\n    action: send_message\n    text: tick\n";
         assert!(parse_yaml(yaml).is_ok(), "30m interval should be valid");
+    }
+
+    #[test]
+    fn parse_one_shot_schedule_at_rfc3339_time() {
+        let yaml = "name: One Shot\ntrigger:\n  on: schedule\n  at: '2026-08-10T19:00:00Z'\nsteps:\n  - id: send\n    action: send_message\n    text: '@JG HEY!'\n";
+        let (def, _) = parse_yaml(yaml).expect("parse one-shot schedule");
+        match def.trigger {
+            TriggerDef::Schedule { at, cron, interval } => {
+                assert_eq!(at.expect("at").to_rfc3339(), "2026-08-10T19:00:00+00:00");
+                assert!(cron.is_none());
+                assert!(interval.is_none());
+            }
+            other => panic!("unexpected trigger: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn schedule_rejects_multiple_timing_modes() {
+        let yaml = "name: Ambiguous\ntrigger:\n  on: schedule\n  at: '2026-08-10T19:00:00Z'\n  interval: 2m\nsteps:\n  - id: send\n    action: send_message\n    text: hi\n";
+        let err = parse_yaml(yaml).expect_err("multiple timing modes must fail");
+        assert!(err.to_string().contains("exactly one"));
+    }
+
+    #[test]
+    fn send_message_accepts_explicit_mentions() {
+        let pubkey = "a".repeat(64);
+        let yaml = format!(
+            "name: Mention\ntrigger:\n  on: webhook\nsteps:\n  - id: send\n    action: send_message\n    text: '@JG HEY!'\n    mentions:\n      - '{pubkey}'\n"
+        );
+        let (def, _) = parse_yaml(&yaml).expect("parse mention");
+        match &def.steps[0].action {
+            ActionDef::SendMessage { mentions, .. } => assert_eq!(mentions, &[pubkey]),
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 
     #[test]

@@ -53,6 +53,11 @@ use dashmap::DashMap;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+/// Poll cadence for workflow schedules. One-shot reminders need substantially
+/// tighter delivery than minute-granularity cron while durable claims still
+/// prevent duplicate firing across the overlapping scan windows.
+const SCHEDULER_TICK_SECS: u64 = 10;
+
 /// Runtime configuration for the workflow engine.
 #[derive(Clone, Debug)]
 pub struct WorkflowConfig {
@@ -77,7 +82,7 @@ pub struct WorkflowEngine {
     pub(crate) config: WorkflowConfig,
     /// Semaphore enforcing `config.max_concurrent` simultaneous workflow runs.
     pub(crate) run_semaphore: Arc<Semaphore>,
-    /// Last-fired timestamps for interval-triggered workflows, keyed by
+    /// Last-fired timestamps for interval and one-shot workflows, keyed by
     /// `(community_id, workflow_id)`. The same workflow UUID can exist in two
     /// communities (the PK is `(community_id, id)`); keying by bare id would let
     /// one community's interval fire suppress the other's for the interval.
@@ -464,11 +469,11 @@ impl WorkflowEngine {
         interval_prefilter_should_fire(&self.last_fired, community_id, workflow_id, dur, last, now)
     }
 
-    /// Background loop for scheduled (cron/interval) triggers.
+    /// Background loop for scheduled (one-shot/cron/interval) triggers.
     ///
-    /// Ticks every 60 seconds. For each active workflow with a `Schedule`
-    /// trigger, checks whether the cron expression or interval has elapsed
-    /// and spawns execution if so.
+    /// Ticks every 10 seconds. For each active workflow with a `Schedule`
+    /// trigger, checks whether the one-shot time, cron expression, or interval
+    /// has elapsed and spawns execution if so.
     ///
     /// Uses window-based matching for cron expressions to handle tick drift:
     /// `schedule.after(&(now - 60s)).next() <= now` instead of `includes(now)`.
@@ -481,17 +486,20 @@ impl WorkflowEngine {
     /// `latest_scheduled_workflow_fire` so a process bounce cannot double-fire
     /// within an interval.
     pub async fn run(self: &Arc<Self>) {
-        tracing::info!("WorkflowEngine cron loop started (60s tick)");
+        tracing::info!(
+            tick_secs = SCHEDULER_TICK_SECS,
+            "WorkflowEngine schedule loop started"
+        );
 
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(SCHEDULER_TICK_SECS)).await;
 
             let now = Utc::now();
 
             let workflows = match self.db.list_all_enabled_workflows().await {
                 Ok(wf) => wf,
                 Err(e) => {
-                    tracing::error!("Cron tick: failed to load workflows: {e}");
+                    tracing::error!("Schedule tick: failed to load workflows: {e}");
                     continue;
                 }
             };
@@ -507,7 +515,7 @@ impl WorkflowEngine {
                         Err(e) => {
                             tracing::warn!(
                                 workflow_id = %workflow.id,
-                                "Cron tick: failed to parse workflow definition: {e}"
+                                "Schedule tick: failed to parse workflow definition: {e}"
                             );
                             continue;
                         }
@@ -522,7 +530,7 @@ impl WorkflowEngine {
                 let Some(channel_id) = workflow.channel_id else {
                     tracing::warn!(
                         workflow_id = %workflow.id,
-                        "Cron tick: skipping schedule workflow with no channel_id"
+                        "Schedule tick: skipping workflow with no channel_id"
                     );
                     continue;
                 };
@@ -534,6 +542,7 @@ impl WorkflowEngine {
                 // never `now`, which is per-pod and would let every pod fire.
                 let (scheduled_for, trigger_type) = match &def.trigger {
                     schema::TriggerDef::Schedule {
+                        at: None,
                         cron: Some(expr),
                         interval: None,
                     } => match cron_fire_instant(expr, now, 60, workflow.id) {
@@ -541,6 +550,7 @@ impl WorkflowEngine {
                         None => continue,
                     },
                     schema::TriggerDef::Schedule {
+                        at: None,
                         cron: None,
                         interval: Some(dur),
                     } => {
@@ -568,7 +578,7 @@ impl WorkflowEngine {
                                     tracing::warn!(
                                         community_id = %community_id,
                                         workflow_id = %workflow.id,
-                                        "Cron tick: failed to read interval restart anchor, \
+                                        "Schedule tick: failed to read interval restart anchor, \
                                          suppressing this tick: {e}"
                                     );
                                     None
@@ -589,6 +599,43 @@ impl WorkflowEngine {
                             None => continue,
                         }
                     }
+                    schema::TriggerDef::Schedule {
+                        at: Some(at),
+                        cron: None,
+                        interval: None,
+                    } => {
+                        if *at > now {
+                            continue;
+                        }
+                        let last = match self.last_fired.get(&(community_id, workflow.id)) {
+                            Some(t) => Some(*t),
+                            None => match self
+                                .db
+                                .latest_scheduled_workflow_fire(community_id, workflow.id)
+                                .await
+                            {
+                                Ok(anchor) => anchor,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        community_id = %community_id,
+                                        workflow_id = %workflow.id,
+                                        "Schedule tick: failed to read one-shot fire state, \
+                                         suppressing this tick: {e}"
+                                    );
+                                    continue;
+                                }
+                            },
+                        };
+                        match one_shot_fire_instant(*at, now, last) {
+                            Some(instant) => (instant, "at"),
+                            None => {
+                                if let Some(anchor) = last {
+                                    self.last_fired.insert((community_id, workflow.id), anchor);
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     _ => continue, // Non-schedule triggers handled by on_event()
                 };
 
@@ -603,7 +650,7 @@ impl WorkflowEngine {
                 {
                     tracing::warn!(
                         workflow_id = %workflow.id,
-                        "Cron tick: skipping workflow — owner authority check failed: {e}"
+                        "Schedule tick: skipping workflow — owner authority check failed: {e}"
                     );
                     continue;
                 }
@@ -626,15 +673,20 @@ impl WorkflowEngine {
                         // claimed this instant. Still advance the in-memory
                         // interval clock so we don't re-attempt the claim every
                         // tick for the rest of the interval.
-                        if trigger_type == "interval" {
-                            self.last_fired.insert((community_id, workflow.id), now);
+                        if matches!(trigger_type, "interval" | "at") {
+                            let anchor = if trigger_type == "at" {
+                                scheduled_for
+                            } else {
+                                now
+                            };
+                            self.last_fired.insert((community_id, workflow.id), anchor);
                         }
                         continue;
                     }
                     Err(e) => {
                         tracing::error!(
                             workflow_id = %workflow.id,
-                            "Cron tick: scheduled-fire claim failed: {e}"
+                            "Schedule tick: scheduled-fire claim failed: {e}"
                         );
                         continue;
                     }
@@ -652,7 +704,7 @@ impl WorkflowEngine {
                     Err(e) => {
                         tracing::error!(
                             workflow_id = %workflow.id,
-                            "Cron tick: failed to serialize trigger context: {e}"
+                            "Schedule tick: failed to serialize trigger context: {e}"
                         );
                         continue;
                     }
@@ -672,7 +724,7 @@ impl WorkflowEngine {
                     Err(e) => {
                         tracing::error!(
                             workflow_id = %workflow.id,
-                            "Cron tick: failed to create workflow run: {e}"
+                            "Schedule tick: failed to create workflow run: {e}"
                         );
                         // The claim is held but the run failed to create. The
                         // claim row intentionally stays (its `workflow_run_id`
@@ -693,7 +745,7 @@ impl WorkflowEngine {
                     tracing::warn!(
                         workflow_id = %workflow.id,
                         run_id = %run_id,
-                        "Cron tick: failed to attach run to scheduled-fire claim: {e}"
+                        "Schedule tick: failed to attach run to scheduled-fire claim: {e}"
                     );
                 }
 
@@ -702,16 +754,21 @@ impl WorkflowEngine {
                 // Only needed for interval triggers — cron uses window-based
                 // matching which already prevents double-fire within the same
                 // minute, and the durable claim backstops both.
-                if trigger_type == "interval" {
-                    self.last_fired.insert((community_id, workflow.id), now);
+                if matches!(trigger_type, "interval" | "at") {
+                    let anchor = if trigger_type == "at" {
+                        scheduled_for
+                    } else {
+                        now
+                    };
+                    self.last_fired.insert((community_id, workflow.id), anchor);
                 }
 
-                // Fix 6: log the specific trigger type (cron vs interval).
+                // Fix 6: log the specific schedule trigger type.
                 tracing::info!(
                     workflow_id = %workflow.id,
                     run_id = %run_id,
                     trigger = trigger_type,
-                    "Cron trigger fired"
+                    "Schedule trigger fired"
                 );
 
                 let engine = Arc::clone(self);
@@ -778,12 +835,23 @@ fn cron_fire_instant(
     }
 }
 
+/// Resolve a durable one-shot schedule. A due timestamp remains eligible until
+/// its deterministic fire instant has been claimed, so relay downtime cannot
+/// cause a reminder to be silently skipped.
+fn one_shot_fire_instant(
+    at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    last_claimed: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    (at <= now && last_claimed != Some(at)).then_some(at)
+}
+
 /// Quantize `now` to the interval bucket boundary, yielding a deterministic
 /// claim anchor that every pod computes identically within the same bucket.
 ///
 /// The boundary is `floor(now / interval) * interval` from the Unix epoch.
-/// Because the scheduler ticks every 60s and interval schedules are minutes or
-/// longer, bounded cross-pod clock skew keeps all pods inside the same bucket,
+/// Because interval schedules are minutes or longer, bounded cross-pod clock
+/// skew keeps all pods inside the same bucket,
 /// so they collide on one `(community, workflow, scheduled_for)` claim — only
 /// one wins and creates the run. Returns `None` if the duration is unparseable
 /// or non-positive (the caller skips firing).
@@ -1143,6 +1211,40 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_waits_until_due_and_anchors_on_requested_time() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-08-10T19:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            one_shot_fire_instant(at, at - chrono::Duration::seconds(1), None),
+            None
+        );
+        assert_eq!(one_shot_fire_instant(at, at, None), Some(at));
+        assert_eq!(
+            one_shot_fire_instant(at, at + chrono::Duration::hours(2), None),
+            Some(at),
+            "a relay restart after the due time must catch up the one-shot"
+        );
+    }
+
+    #[test]
+    fn one_shot_does_not_refire_after_durable_claim() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-08-10T19:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            one_shot_fire_instant(at, at + chrono::Duration::days(1), Some(at)),
+            None
+        );
+        let updated_at = at + chrono::Duration::hours(1);
+        assert_eq!(
+            one_shot_fire_instant(updated_at, updated_at, Some(at)),
+            Some(updated_at),
+            "updating a workflow to a new one-shot time must create a new fire instant"
+        );
+    }
+
+    #[test]
     fn interval_fire_instant_quantizes_to_bucket_boundary() {
         // Two pods ticking at different sub-interval offsets must compute the
         // *same* bucket boundary so they collide on one claim. 1h interval,
@@ -1372,6 +1474,7 @@ steps:
     #[test]
     fn schedule_trigger_never_matches_events() {
         let trigger = TriggerDef::Schedule {
+            at: None,
             cron: Some("0 9 * * 1-5".to_owned()),
             interval: None,
         };
@@ -1474,6 +1577,7 @@ steps:
         let msg_trigger = TriggerDef::MessagePosted { filter: None };
         let react_trigger = TriggerDef::ReactionAdded { emoji: None };
         let sched_trigger = TriggerDef::Schedule {
+            at: None,
             cron: None,
             interval: Some("1h".to_owned()),
         };

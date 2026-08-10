@@ -2,8 +2,8 @@
 name: buzz-cli
 description: >
   Buzz CLI for relay operations: owner-reviewed agent drafts, messaging,
-  channels, DMs, users, workflows, feed, reactions, canvas, social, repos,
-  uploads, and agent memory.
+  channels, DMs, users, workflows, durable scheduled messages, feed, reactions,
+  canvas, social, repos, uploads, and agent memory.
 version: 1
 ---
 
@@ -18,6 +18,37 @@ version: 1
 `BUZZ_AUTH_TAG` is required for `buzz agents draft-create` and `buzz agents draft-update` because those commands send owner-reviewed Desktop drafts. If missing, explain that this managed agent cannot open owner-reviewed agent drafts from chat.
 
 Run the bundled CLI with `--help` and `<command> <subcommand> --help` to discover all flags, arguments, and usage. This skill documents only what `--help` cannot tell you.
+
+## Reminders and Scheduled Messages
+
+For requests such as “remind me in two minutes,” “tell me later,” or “send this
+at 3 PM,” create a durable one-shot scheduled message. **Never implement a
+reminder with `sleep`, a background shell process, polling, or an open agent
+turn.** Those approaches are lost on restart and keep the agent occupied.
+
+Use `--after` for a relative delay or `--at` for an absolute RFC 3339 time:
+
+```bash
+buzz schedules create --channel <current-channel-uuid> \
+  --after 2m --content '@JG HEY!' --mention <jg-pubkey>
+
+buzz schedules create --channel <current-channel-uuid> \
+  --at '2026-08-10T22:00:00Z' --content '@JG Time to leave' \
+  --mention <jg-pubkey>
+```
+
+Use the channel and user pubkey from the current Buzz context; do not ask for
+values already present there. `--mention` is repeatable and ensures the
+recipient is notified even when the display name is ambiguous. The command
+returns a `schedule_id` and `scheduled_for` immediately; report that the
+reminder was scheduled, not delivered.
+
+Manage scheduled-message definitions with:
+
+```bash
+buzz schedules list --channel <current-channel-uuid>
+buzz schedules cancel --schedule <schedule-id>
+```
 
 ## Conversational Agent Management
 
@@ -53,7 +84,7 @@ Output varies by command group — `--help` shows flags but not response shapes.
 
 **Read commands** (messages, channels, users, feed, workflows): normalized JSON arrays with `sig` stripped. Fields: `{id, pubkey, kind, content, created_at, tags}` for events; command-specific shapes for channels (`{channel_id, name, description, created_at}`), users (kind:0 profile JSON with `pubkey` injected), workflows (`{workflow_id, content, created_at, pubkey}`).
 
-**Write commands**: all return `{event_id, accepted, message}`. Create commands add the generated entity ID: `channels create` → `channel_id`, `dms open` → `dm_id`, `workflows create` → `workflow_id`. Agent draft commands add `{request_id, action, saved: false}` because they only open an owner-reviewed Desktop draft.
+**Write commands**: all return `{event_id, accepted, message}`. Create commands add the generated entity ID: `channels create` → `channel_id`, `dms open` → `dm_id`, `workflows create` → `workflow_id`, `schedules create` → `schedule_id` plus `scheduled_for`. Agent draft commands add `{request_id, action, saved: false}` because they only open an owner-reviewed Desktop draft.
 
 **Exceptions to the above patterns:**
 
